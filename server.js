@@ -25,27 +25,6 @@ const liveCache = {
   data: {},
 };
 
-function parseNum(val) {
-  if (typeof val === "number") return Number.isFinite(val) ? val : NaN;
-  if (val === null || val === undefined) return NaN;
-  let s = String(val).trim().replace(/[₺$€%\s]/g, "");
-  if (!s) return NaN;
-  if (/^-?\d+(\.\d+)?$/.test(s)) {
-    const n = parseFloat(s);
-    return Number.isFinite(n) ? n : NaN;
-  }
-  if (s.includes(",")) {
-    s = s.replace(/\./g, "").replace(",", ".");
-    const n = parseFloat(s);
-    return Number.isFinite(n) ? n : NaN;
-  }
-  if ((s.match(/\./g) || []).length > 1) {
-    s = s.replace(/\./g, "");
-  }
-  const n = parseFloat(s);
-  return Number.isFinite(n) ? n : NaN;
-}
-
 function r2(n) {
   return Math.round(n * 100) / 100;
 }
@@ -136,7 +115,6 @@ function completeGoldMap(map, usdTry, eurTry) {
   return map;
 }
 
-// 1) HAREM SOCKET.IO (Erisim aciksa anlik dinler)
 const socket = io("https://socketweb.haremaltin.com", {
   transports: ["websocket", "polling"],
   reconnection: true,
@@ -171,7 +149,6 @@ async function fetchJson(url, options = {}, ms = 4500) {
   }
 }
 
-// KAYNAK A: Harem Altin HTTP
 async function tryHaremDirect() {
   try {
     const json = await fetchJson(
@@ -192,7 +169,6 @@ async function tryHaremDirect() {
   return false;
 }
 
-// KAYNAK B: Swissquote Canli Kurumsal Piyasa (Saniyelik XAU/USD + USD/TRY + EUR/TRY)
 async function trySwissquoteLive() {
   try {
     const [xauArr, usdArr, eurArr] = await Promise.all([
@@ -246,7 +222,6 @@ async function trySwissquoteLive() {
   return false;
 }
 
-// KAYNAK C: BTCTurk Canli Altin (PAXG/TRY)
 async function tryBtcturkLive() {
   try {
     const json = await fetchJson("https://api.btcturk.com/api/v2/ticker?pairSymbol=PAXGTRY", {}, 4500);
@@ -273,7 +248,6 @@ async function tryBtcturkLive() {
   return false;
 }
 
-// KAYNAK D: jsDelivr Global CDN Doviz/Altin Yedegi
 async function tryJsdelivrCdn() {
   try {
     const json = await fetchJson(
