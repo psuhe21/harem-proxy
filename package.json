@@ -1,0 +1,17 @@
+{
+  "name": "harem-altin-proxy",
+  "version": "1.0.0",
+  "description": "Harem Altin canli kur koprusu (WebSocket + HTTP yedekli)",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "socket.io-client": "^4.7.5"
+  }
+}
