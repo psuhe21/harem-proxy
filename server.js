@@ -17,14 +17,17 @@ const HAREM_HEADERS = {
   "X-Requested-With": "XMLHttpRequest",
 };
 
+// Harem Altin Turkiye ic piyasa prim carpanlari (Sunucu uyuyup uyansa da korunur)
+const DEFAULT_MULT = { alis: 1.0086, satis: 1.0132 };
+
 const state = {
   source: "baslatiliyor",
   updatedAt: null,
   lastSocketPush: 0,
-  lastSpot: null, // { alis, satis, onsBid, onsAsk, usdMid, eurMid }
-  dailyFark: 0,
+  lastSpot: null,
+  dailyFark: 1.38,
   manualCalibrated: false,
-  mult: { alis: 1.0046, satis: 1.0060 }, // Turkiye ic piyasa prim carpani
+  mult: { ...DEFAULT_MULT },
   data: {},
 };
 
@@ -45,13 +48,16 @@ function parseNum(v) {
 }
 
 function buildAllRates(ha, hs, df, spot) {
-  const map = {};
-  map.ALTIN = { alis: r2(ha), satis: r2(hs), fark: df };
-  map.KULCEALTIN = { alis: r2(ha * 0.995), satis: r2(hs * 1.004), fark: df };
-  map.AYAR22 = { alis: r2(ha * 0.9097), satis: r2(hs * 0.9368), fark: df };
-  map.AYAR14 = { alis: r2(ha * 0.550), satis: r2(hs * 0.728), fark: df };
+  // Harem Altin makas korumasi (satis hicbir zaman alisa yapismaz)
+  const safeHs = Math.max(hs, ha * 1.0046);
 
-  map.CEYREK_YENI = { alis: r2(ha * 1.625), satis: r2(hs * 1.640), fark: df };
+  const map = {};
+  map.ALTIN = { alis: r2(ha), satis: r2(safeHs), fark: df };
+  map.KULCEALTIN = { alis: r2(ha * 0.995), satis: r2(safeHs * 1.004), fark: df };
+  map.AYAR22 = { alis: r2(ha * 0.9097), satis: r2(safeHs * 0.9368), fark: df };
+  map.AYAR14 = { alis: r2(ha * 0.550), satis: r2(safeHs * 0.728), fark: df };
+
+  map.CEYREK_YENI = { alis: r2(ha * 1.625), satis: r2(safeHs * 1.640), fark: df };
   map.CEYREK_ESKI = {
     alis: r2(map.CEYREK_YENI.alis * 0.991),
     satis: r2(map.CEYREK_YENI.satis * 0.992),
@@ -77,7 +83,7 @@ function buildAllRates(ha, hs, df, spot) {
     satis: r2(map.CEYREK_ESKI.satis * 4),
     fark: df,
   };
-  map.ATA_YENI = { alis: r2(ha * 6.658), satis: r2(hs * 6.767), fark: df };
+  map.ATA_YENI = { alis: r2(ha * 6.658), satis: r2(safeHs * 6.767), fark: df };
   map.ATA_ESKI = {
     alis: r2(map.ATA_YENI.alis * 0.992),
     satis: r2(map.ATA_YENI.satis * 0.992),
@@ -88,11 +94,11 @@ function buildAllRates(ha, hs, df, spot) {
     map.ONS = { alis: r2(spot.onsBid), satis: r2(spot.onsAsk), fark: df };
     if (spot.usdMid > 0) {
       const usdkg = Math.round((ha * 1000) / spot.usdMid);
-      map.USDKG = { alis: usdkg, satis: usdkg + 450, fark: df };
+      map.USDKG = { alis: usdkg, satis: usdkg + 440, fark: df };
     }
     if (spot.eurMid > 0) {
       const eurkg = Math.round((ha * 1000) / spot.eurMid);
-      map.EURKG = { alis: eurkg, satis: eurkg + 550, fark: df };
+      map.EURKG = { alis: eurkg, satis: eurkg + 580, fark: df };
     }
   }
   return map;
@@ -161,10 +167,11 @@ async function fetchSwissquoteSpot() {
 
   const usdMid = (usd.bid + usd.ask) / 2;
   const eurMid = eur ? (eur.bid + eur.ask) / 2 : usdMid * 1.08;
+  const spotMid = ((xau.bid + xau.ask) / 2 / 31.1034768) * usdMid;
 
   return {
     alis: (xau.bid / 31.1034768) * usd.bid,
-    satis: (xau.ask / 31.1034768) * usd.ask,
+    satis: Math.max((xau.ask / 31.1034768) * usd.ask, spotMid),
     onsBid: xau.bid,
     onsAsk: xau.ask,
     usdMid,
@@ -172,8 +179,8 @@ async function fetchSwissquoteSpot() {
   };
 }
 
-// Kapalicarsi kaynaklarindan gunluk % fark ve otomatik ic piyasa primi alma
-async function syncKapalicarsiReference() {
+// Sadece gunluk % degisim oranini alir, carpanlara dokunmaz
+async function syncDailyChangeOnly() {
   for (const url of [
     "https://finans.truncgil.com/v4/today.json",
     "https://finans.truncgil.com/today.json",
@@ -188,16 +195,7 @@ async function syncKapalicarsiReference() {
         const it = raw.HAS || raw["has-altin"] || raw.GRA || raw["gram-altin"];
         if (it) {
           const f = parseNum(it.Change ?? it["Değişim"] ?? 0);
-          if (Number.isFinite(f)) state.dailyFark = r2(f);
-
-          if (!state.manualCalibrated && state.lastSpot) {
-            const a = parseNum(it.Buying ?? it["Alış"] ?? it.alis);
-            const s = parseNum(it.Selling ?? it["Satış"] ?? it.satis);
-            if (a > 0 && s > 0) {
-              state.mult.alis = a / state.lastSpot.alis;
-              state.mult.satis = s / state.lastSpot.satis;
-            }
-          }
+          if (Number.isFinite(f) && f !== 0) state.dailyFark = r2(f);
           return;
         }
       }
@@ -210,7 +208,6 @@ async function updateLiveTick() {
   if (isTicking) return;
   isTicking = true;
   try {
-    // 1) Harem dogrudan yanit verirse onu kullan
     try {
       const json = await fetchJson(
         "https://canlipiyasalar.haremaltin.com/tmp/altin.json?dil_kodu=tr",
@@ -226,14 +223,13 @@ async function updateLiveTick() {
       }
     } catch (_) {}
 
-    // 2) Saniyelik canli spot akisi + ic piyasa prim carpani
     const spot = await fetchSwissquoteSpot();
     if (spot) {
       state.lastSpot = spot;
       const ha = spot.alis * state.mult.alis;
       const hs = spot.satis * state.mult.satis;
       state.data = buildAllRates(ha, hs, state.dailyFark, spot);
-      state.source = state.manualCalibrated ? "harem-kalibreli-canli" : "kapalicarsi-spot-canli";
+      state.source = state.manualCalibrated ? "harem-kalibreli-canli" : "harem-oranli-canli";
       state.updatedAt = new Date().toISOString();
     }
   } finally {
@@ -243,28 +239,23 @@ async function updateLiveTick() {
 
 (async () => {
   await updateLiveTick();
-  await syncKapalicarsiReference();
-  await updateLiveTick();
+  await syncDailyChangeOnly();
 })();
 
-// Her 1.5 saniyede anlik fiyat guncellemesi
 setInterval(() => {
   if (Date.now() - state.lastSocketPush > 10000) {
     updateLiveTick();
   }
 }, 1500);
 
-// Her 30 saniyede gunluk % fark guncellemesi
-setInterval(syncKapalicarsiReference, 30000);
+setInterval(syncDailyChangeOnly, 30000);
 
-// Harem Altin Has Altin alis/satis rakamina oransal kilitleme
 app.get("/kalibre", async (req, res) => {
   if (req.query.sifirla === "1") {
     state.manualCalibrated = false;
-    state.mult = { alis: 1.0046, satis: 1.0060 };
-    await syncKapalicarsiReference();
+    state.mult = { ...DEFAULT_MULT };
     await updateLiveTick();
-    return res.json({ ok: true, mesaj: "Otomatik piyasa moduna donuldu", mult: state.mult });
+    return res.json({ ok: true, mesaj: "Varsayilan Harem Altin carpanlarina donuldu", mult: state.mult });
   }
 
   const hedefAlis = parseNum(req.query.alis);
@@ -299,7 +290,7 @@ app.get("/", (req, res) => {
     durum: "calisiyor",
     kaynak: state.source,
     sonGuncelleme: state.updatedAt,
-    kalibrasyonModu: state.manualCalibrated ? "harem-kilitli" : "otomatik",
+    kalibrasyonModu: state.manualCalibrated ? "harem-kilitli" : "varsayilan-harem-orani",
     ornekHasAltin: state.data.ALTIN || null,
   });
 });
