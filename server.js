@@ -22,6 +22,8 @@ const liveCache = {
   updatedAt: null,
   lastSocketPush: 0,
   lastError: null,
+  rawHas: null,
+  calibration: { alis: 0, satis: 0 },
   data: {},
 };
 
@@ -29,7 +31,21 @@ function r2(n) {
   return Math.round(n * 100) / 100;
 }
 
-function completeGoldMap(map, usdTry, eurTry) {
+function parseNum(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : NaN;
+  if (v === null || v === undefined) return NaN;
+  let s = String(v).trim().replace(/[₺$€%\s]/g, "");
+  if (!s) return NaN;
+  if (/^-?\d+(\.\d+)?$/.test(s)) return parseFloat(s);
+  if (s.includes(",")) s = s.replace(/\./g, "").replace(",", ".");
+  else if ((s.match(/\./g) || []).length > 1) s = s.replace(/\./g, "");
+  const n = parseFloat(s);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function applyCalibrationAndComplete(baseMap, usdTry, eurTry) {
+  const map = JSON.parse(JSON.stringify(baseMap));
+
   if (!map.ALTIN && map.KULCEALTIN) {
     map.ALTIN = {
       alis: r2(map.KULCEALTIN.alis * 1.005),
@@ -39,16 +55,22 @@ function completeGoldMap(map, usdTry, eurTry) {
   }
   if (!map.ALTIN || !map.ALTIN.alis) return map;
 
+  liveCache.rawHas = { alis: map.ALTIN.alis, satis: map.ALTIN.satis };
+
+  const calAlis = liveCache.calibration.alis || 0;
+  const calSatis = liveCache.calibration.satis || 0;
+  if (calAlis !== 0 || calSatis !== 0) {
+    map.ALTIN.alis = r2(map.ALTIN.alis + calAlis);
+    map.ALTIN.satis = r2(map.ALTIN.satis + calSatis);
+  }
+
   const ha = map.ALTIN.alis;
   const hs = map.ALTIN.satis;
   const df = map.ALTIN.fark || 0;
 
-  if (!map.KULCEALTIN) {
-    map.KULCEALTIN = { alis: r2(ha * 0.995), satis: r2(hs * 1.004), fark: df };
-  }
-  if (!map.AYAR22) {
-    map.AYAR22 = { alis: r2(ha * 0.910), satis: r2(hs * 0.937), fark: df };
-  }
+  // Harem Altin birebir carpan oranlari
+  map.KULCEALTIN = { alis: r2(ha * 0.995), satis: r2(hs * 1.004), fark: df };
+  map.AYAR22 = { alis: r2(ha * 0.9097), satis: r2(hs * 0.9368), fark: df };
   if (!map.AYAR14) {
     map.AYAR14 = { alis: r2(ha * 0.550), satis: r2(hs * 0.728), fark: df };
   }
@@ -137,7 +159,7 @@ socket.on("price_changed", (payload) => {
 
 socket.on("connect_error", () => {});
 
-async function fetchJson(url, options = {}, ms = 4500) {
+async function fetchJson(url, options = {}, ms = 4000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
   try {
@@ -154,13 +176,14 @@ async function tryHaremDirect() {
     const json = await fetchJson(
       "https://canlipiyasalar.haremaltin.com/tmp/altin.json?dil_kodu=tr",
       { method: "GET", headers: HAREM_HEADERS },
-      3500
+      3000
     );
     const kurlar = json?.data || json;
     if (kurlar && typeof kurlar === "object" && (kurlar.ALTIN || kurlar.AYAR22)) {
       liveCache.data = { ...liveCache.data, ...kurlar };
       liveCache.source = "harem-http";
       liveCache.updatedAt = new Date().toISOString();
+      liveCache.lastError = null;
       return true;
     }
   } catch (e) {
@@ -169,12 +192,112 @@ async function tryHaremDirect() {
   return false;
 }
 
+async function tryKapalicarsiFeeds() {
+  // 1) Truncgil Kapalicarsi
+  for (const url of [
+    "https://finans.truncgil.com/v4/today.json",
+    "https://finans.truncgil.com/today.json",
+  ]) {
+    try {
+      const raw = await fetchJson(
+        url,
+        { headers: { "User-Agent": HAREM_HEADERS["User-Agent"], Accept: "application/json" } },
+        3500
+      );
+      if (raw && typeof raw === "object") {
+        const pick = (keys) => {
+          for (const k of keys) {
+            const it = raw[k];
+            if (!it || typeof it !== "object") continue;
+            const a = parseNum(it.Buying ?? it["Alış"] ?? it.alis);
+            const s = parseNum(it.Selling ?? it["Satış"] ?? it.satis);
+            const f = parseNum(it.Change ?? it["Değişim"] ?? 0);
+            if (a > 0 && s > 0) return { alis: r2(a), satis: r2(s), fark: Number.isFinite(f) ? r2(f) : 0 };
+          }
+          return null;
+        };
+        const map = {};
+        const has = pick(["HAS", "has-altin", "gram-has-altin"]);
+        const gra = pick(["GRA", "gram-altin"]);
+        const a22 = pick(["22A", "YIA", "22-ayar-bilezik"]);
+        const a14 = pick(["14A", "14-ayar-altin"]);
+        const cey = pick(["CEYREK", "ceyrek-altin"]);
+        const yar = pick(["YARIM", "yarim-altin"]);
+        const tam = pick(["TAM", "CUMHURIYET", "tam-altin", "cumhuriyet-altini"]);
+        const ata = pick(["ATA", "ata-altin"]);
+        const ons = pick(["ONS", "ons"]);
+        const usd = pick(["USD", "dolar"]);
+        const eur = pick(["EUR", "euro"]);
+
+        if (has) map.ALTIN = has;
+        if (gra) map.KULCEALTIN = gra;
+        if (a22) map.AYAR22 = a22;
+        if (a14) map.AYAR14 = a14;
+        if (cey) map.CEYREK_YENI = cey;
+        if (yar) map.YARIM_YENI = yar;
+        if (tam) map.TEK_YENI = tam;
+        if (ata) map.ATA_YENI = ata;
+        if (ons) map.ONS = ons;
+
+        if (map.ALTIN || map.KULCEALTIN) {
+          const usdMid = usd ? (usd.alis + usd.satis) / 2 : 0;
+          const eurMid = eur ? (eur.alis + eur.satis) / 2 : 0;
+          liveCache.data = applyCalibrationAndComplete(map, usdMid, eurMid);
+          liveCache.source = "kapalicarsi-canli";
+          liveCache.updatedAt = new Date().toISOString();
+          liveCache.lastError = null;
+          return true;
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 2) Genelpara Kapalicarsi
+  try {
+    const gp = await fetchJson(
+      "https://api.genelpara.com/embed/altin.json",
+      { headers: { "User-Agent": HAREM_HEADERS["User-Agent"] } },
+      3500
+    );
+    if (gp && typeof gp === "object") {
+      const pickGp = (k) => {
+        const it = gp[k];
+        if (!it) return null;
+        const a = parseNum(it.alis);
+        const s = parseNum(it.satis);
+        const f = parseNum(it.degisim ?? 0);
+        if (a > 0 && s > 0) return { alis: r2(a), satis: r2(s), fark: Number.isFinite(f) ? r2(f) : 0 };
+        return null;
+      };
+      const map = {};
+      if (pickGp("GA")) map.KULCEALTIN = pickGp("GA");
+      if (pickGp("22A")) map.AYAR22 = pickGp("22A");
+      if (pickGp("14A")) map.AYAR14 = pickGp("14A");
+      if (pickGp("C")) map.CEYREK_YENI = pickGp("C");
+      if (pickGp("Y")) map.YARIM_YENI = pickGp("Y");
+      if (pickGp("T") || pickGp("CMR")) map.TEK_YENI = pickGp("T") || pickGp("CMR");
+      if (pickGp("ATA")) map.ATA_YENI = pickGp("ATA");
+      if (pickGp("ONS")) map.ONS = pickGp("ONS");
+
+      if (map.KULCEALTIN || map.CEYREK_YENI) {
+        liveCache.data = applyCalibrationAndComplete(map, 0, 0);
+        liveCache.source = "kapalicarsi-genelpara";
+        liveCache.updatedAt = new Date().toISOString();
+        liveCache.lastError = null;
+        return true;
+      }
+    }
+  } catch (_) {}
+
+  return false;
+}
+
 async function trySwissquoteLive() {
   try {
     const [xauArr, usdArr, eurArr] = await Promise.all([
-      fetchJson("https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD", {}, 4500),
-      fetchJson("https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/USD/TRY", {}, 4500),
-      fetchJson("https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/EUR/TRY", {}, 4500).catch(() => null),
+      fetchJson("https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD", {}, 4000),
+      fetchJson("https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/USD/TRY", {}, 4000),
+      fetchJson("https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/EUR/TRY", {}, 4000).catch(() => null),
     ]);
 
     const extractBbo = (arr) => {
@@ -209,9 +332,7 @@ async function trySwissquoteLive() {
     };
 
     const eurMid = eur ? (eur.bid + eur.ask) / 2 : ((usd.bid + usd.ask) / 2) * 1.08;
-    completeGoldMap(map, (usd.bid + usd.ask) / 2, eurMid);
-
-    liveCache.data = { ...liveCache.data, ...map };
+    liveCache.data = applyCalibrationAndComplete(map, (usd.bid + usd.ask) / 2, eurMid);
     liveCache.source = "canli-piyasa-feed";
     liveCache.updatedAt = new Date().toISOString();
     liveCache.lastError = null;
@@ -222,73 +343,14 @@ async function trySwissquoteLive() {
   return false;
 }
 
-async function tryBtcturkLive() {
-  try {
-    const json = await fetchJson("https://api.btcturk.com/api/v2/ticker?pairSymbol=PAXGTRY", {}, 4500);
-    const row = Array.isArray(json?.data) ? json.data[0] : null;
-    if (!row || Number(row.bid) <= 0 || Number(row.ask) <= 0) return false;
-
-    const hasAlis = r2(Number(row.bid) / 31.1034768);
-    const hasSatis = r2(Number(row.ask) / 31.1034768);
-    const fark = r2(Number(row.dailyPercent || 0));
-
-    const map = {
-      ALTIN: { alis: hasAlis, satis: hasSatis, fark },
-    };
-    completeGoldMap(map, 0, 0);
-
-    liveCache.data = { ...liveCache.data, ...map };
-    liveCache.source = "btcturk-altin-canli";
-    liveCache.updatedAt = new Date().toISOString();
-    liveCache.lastError = null;
-    return true;
-  } catch (e) {
-    liveCache.lastError = "BTCTurk: " + e.message;
-  }
-  return false;
-}
-
-async function tryJsdelivrCdn() {
-  try {
-    const json = await fetchJson(
-      "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/xau.json",
-      {},
-      4500
-    );
-    const xau = json?.xau;
-    if (!xau || Number(xau.try) <= 0) return false;
-
-    const midGram = Number(xau.try) / 31.1034768;
-    const usdTry = Number(xau.usd) > 0 ? Number(xau.try) / Number(xau.usd) : 0;
-    const eurTry = Number(xau.eur) > 0 ? Number(xau.try) / Number(xau.eur) : 0;
-
-    const map = {
-      ALTIN: { alis: r2(midGram * 0.997), satis: r2(midGram * 1.003), fark: 0 },
-      ONS: Number(xau.usd) > 0 ? { alis: r2(Number(xau.usd)), satis: r2(Number(xau.usd) + 0.5), fark: 0 } : undefined,
-    };
-    if (!map.ONS) delete map.ONS;
-
-    completeGoldMap(map, usdTry, eurTry);
-    liveCache.data = { ...liveCache.data, ...map };
-    liveCache.source = "global-cdn-altin";
-    liveCache.updatedAt = new Date().toISOString();
-    liveCache.lastError = null;
-    return true;
-  } catch (e) {
-    liveCache.lastError = "CDN: " + e.message;
-  }
-  return false;
-}
-
 let isUpdating = false;
 async function updateAllRates() {
   if (isUpdating) return;
   isUpdating = true;
   try {
     if (await tryHaremDirect()) return;
-    if (await trySwissquoteLive()) return;
-    if (await tryBtcturkLive()) return;
-    await tryJsdelivrCdn();
+    if (await tryKapalicarsiFeeds()) return;
+    await trySwissquoteLive();
   } finally {
     isUpdating = false;
   }
@@ -303,13 +365,38 @@ setInterval(() => {
   }
 }, 2000);
 
+// Harem Altin Has Altin alis/satis rakamina tek tikla kalibrasyon ucu
+app.get("/kalibre", async (req, res) => {
+  if (req.query.sifirla === "1") {
+    liveCache.calibration = { alis: 0, satis: 0 };
+    await updateAllRates();
+    return res.json({ ok: true, mesaj: "Kalibrasyon sifirlandi", calibration: liveCache.calibration });
+  }
+  const hedefAlis = parseNum(req.query.alis);
+  const hedefSatis = parseNum(req.query.satis);
+  if (!liveCache.rawHas) await updateAllRates();
+
+  if (Number.isFinite(hedefAlis) && hedefAlis > 0 && liveCache.rawHas?.alis) {
+    liveCache.calibration.alis = r2(hedefAlis - liveCache.rawHas.alis);
+  }
+  if (Number.isFinite(hedefSatis) && hedefSatis > 0 && liveCache.rawHas?.satis) {
+    liveCache.calibration.satis = r2(hedefSatis - liveCache.rawHas.satis);
+  }
+  await updateAllRates();
+  res.json({
+    ok: true,
+    mesaj: "Canli akis Harem Altin rakamina kilitlendi",
+    calibration: liveCache.calibration,
+    guncelHasAltin: liveCache.data.ALTIN,
+  });
+});
+
 app.get("/", (req, res) => {
   res.json({
     durum: "calisiyor",
     kaynak: liveCache.source,
     sonGuncelleme: liveCache.updatedAt,
-    sonHata: liveCache.lastError,
-    kalemSayisi: Object.keys(liveCache.data).length,
+    kalibrasyon: liveCache.calibration,
     ornekHasAltin: liveCache.data.ALTIN || null,
   });
 });
@@ -318,13 +405,11 @@ app.get("/api/kurlar", async (req, res) => {
   if (Object.keys(liveCache.data).length === 0) {
     await updateAllRates();
   }
-
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   res.json({
     ok: Object.keys(liveCache.data).length > 0,
     source: liveCache.source,
     updatedAt: liveCache.updatedAt,
-    lastError: liveCache.lastError,
     meta: { time: Date.now() },
     data: liveCache.data,
   });
