@@ -18,7 +18,7 @@ const HAREM_HEADERS = {
 };
 
 // Harem Altin Turkiye ic piyasa prim carpanlari (Sunucu uyuyup uyansa da korunur)
-const DEFAULT_MULT = { alis: 1.0086, satis: 1.0132 };
+const DEFAULT_MULT = { alis: 1.0048, satis: 1.0093 };
 
 const state = {
   source: "baslatiliyor",
